@@ -1,0 +1,679 @@
+---
+title: "Analysis of Iowa Liquor Sales Data"
+author: "Anthony Mullan, Cameron Smith, Farhad Taghizadeh"
+date: "`r Sys.Date()`"
+output:
+  html_document: default
+  word_document: default
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+
+# Load essential packages that will be used throughout the project
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(dplyr))
+suppressPackageStartupMessages(library(ggplot2))
+suppressPackageStartupMessages(library(lubridate))
+suppressPackageStartupMessages(library(scales))
+suppressPackageStartupMessages(library(tidyverse))
+suppressPackageStartupMessages(library(stringr))
+suppressPackageStartupMessages(library(choroplethr))
+suppressPackageStartupMessages(library(choroplethrMaps))
+suppressPackageStartupMessages(library(patchwork))
+```
+
+# Introduction
+
+This project aims to investigate patterns in wholesale liquor purchases across Iowa. Specifically, we will analyze how sales trends vary by region and season, identifying potential patterns in consumer behavior that can inform inventory management strategies. By examining sales data over time, we hope to uncover insights that may guide liquor retailers in optimizing stock levels and improving revenue. The dataset we will use for this project includes comprehensive records of wholesale liquor purchases by Iowa retailers since January 1, 2012. As Iowa controls liquor distribution, this dataset offers a view of retail liquor sales statewide. The dataset contains 30,000 records spread across 24 attributes, each detailing information such as store locations, liquor brands, sizes, and quantities sold.
+
+# Data Overview
+
+```{r load-data}
+
+# Load the raw liquor sales dataset using fread, error handling to catch if file is not found or incorrect file format
+liquor_data <- tryCatch(
+  fread("Data/raw_dataset.csv"),
+  error = function(e) {
+    stop("Error reading 'raw_dataset.csv': ", e$message)
+  }
+)
+
+head(liquor_data)
+```
+
+The dataset contains over 30,000 records with 24 attributes detailing store locations, liquor categories, sales volumes, and transaction dates.
+
+# Data Cleaning and Preprocessing
+
+```{r clean-data}
+# Error handling to ensure the date column actually exists and is a date
+stopifnot("date" %in% names(liquor_data))
+stopifnot(is.Date(liquor_data$date) || is.POSIXt(liquor_data$date))
+
+# Extract the year from the date column and convert it to a factor
+liquor_data$Year <- as.factor(year(liquor_data$date))
+liquor_data$Month <- as.factor(month(liquor_data$date))
+
+# Create a new 'Season' variable based on the month, assigning each month to a seasonal category
+liquor_data$Season <- as.factor(case_when(
+  month(liquor_data$date) %in% c(12, 1, 2) ~ "Winter",
+  month(liquor_data$date) %in% c(3, 4, 5) ~ "Spring",
+  month(liquor_data$date) %in% c(6, 7, 8) ~ "Summer",
+  month(liquor_data$date) %in% c(9, 10, 11) ~ "Fall"
+))
+
+# Clean county names to ensure consistency for analysis and joins:
+liquor_data <- liquor_data %>%
+  mutate(
+    county = tolower(county),
+    county = str_replace_all(county, " county", ""),
+    county = str_trim(county)
+  )
+
+# Error handling, to ensure that "Graphics" folder exists to save the plots
+if (!dir.exists("Graphics")) dir.create("Graphics")
+
+# Save the cleaned dataset to a new CSV file for future use
+write_csv(liquor_data, "Data/clean_dataset.csv")
+```
+
+```{r define-function}
+
+# Define a reusable function to create a dual-axis chart that displays total sales as bars and overlays volume as a line plot. Useful for comparing monetary and physical sales trends.
+combo_chart <- function(data, xvar, salesvar, volumevar, xlabels = NULL, 
+                        title = "Sales and Volume Chart", 
+                        xlabel = NULL, 
+                        sales_label = "Total Sales ($)", 
+                        volume_label = "Total Volume Sold (Gallons)", 
+                        bar_color = "coral", line_color = "darkgreen", 
+                        file_name = NULL, rotate_x_labels = FALSE) {
+
+  # Error handling, check for zero division to avoid crash if dataset is incomplete
+  if (max(data[[volumevar]], na.rm = TRUE) == 0) {
+  stop("Volume variable has a max of 0 — cannot scale for dual-axis chart.")
+  }
+  
+  # Calculate scale factor for secondary y-axis
+  scale_factor <- max(data[[salesvar]], na.rm = TRUE) / max(data[[volumevar]], na.rm = TRUE)
+
+  # Base ggplot with bars (sales)
+  p <- ggplot(data, aes(x = .data[[xvar]])) +
+    geom_bar(aes(y = .data[[salesvar]]), stat = "identity", fill = bar_color, alpha = 0.7) +
+
+    # Overlay line and points (volume scaled)
+    geom_line(aes(y = .data[[volumevar]] * scale_factor, group = 1), 
+              color = line_color, linewidth = 1.5) +
+    geom_point(aes(y = .data[[volumevar]] * scale_factor),
+               color = line_color, size = 3) +
+
+    # Dual y-axis: sales on left, volume on right
+    scale_y_continuous(
+      name = sales_label,
+      labels = dollar,
+      sec.axis = sec_axis(~ . / scale_factor, name = volume_label, labels = label_comma())
+    ) +
+
+    # Chart titles and minimal theme
+    labs(title = title, x = xlabel) +
+    theme_minimal()
+
+  # Rotate x-axis labels if specified
+  if (rotate_x_labels) {
+    p <- p + theme(axis.text.x = element_text(angle = 90, hjust = 1))
+  }
+
+  # Custom x-axis labels if provided
+  if (!is.null(xlabels)) {
+    p <- p + scale_x_discrete(labels = xlabels)
+  }
+
+  # Save chart if file path provided
+  if (!is.null(file_name)) {
+    ggsave(file_name, plot = p)
+  }
+
+  return(p)
+}
+```
+
+# Exploratory Data Analysis (EDA)
+
+## Time Series Analysis
+
+### Yearly Trend
+
+```{r yearly-trend}
+
+# Aggregate total sales and volume sold by year
+yearly_summary <- liquor_data %>%
+  group_by(Year) %>%
+  summarise(
+    Total_Sales = sum(sale_dollars, na.rm = TRUE),
+    Total_Volume = sum(abs(volume_sold_gallons), na.rm = TRUE)
+  )
+
+# Use the custom combo_chart function to visualize yearly trends
+year_graph1 <- combo_chart(
+  data = yearly_summary,
+  xvar = "Year",
+  salesvar = "Total_Sales",
+  volumevar = "Total_Volume",
+  title = "Total Sales and Volume Sold per Year",
+  xlabel = "Year",
+  file_name = "Graphics/year_graph1.png"
+)
+
+year_graph1
+```
+
+```{r year-trend}
+
+# Calculate the average bottle retail price by year
+avg_retail_by_year <- liquor_data %>%
+  group_by(Year) %>%
+  summarise(Avg_Retail_Price = mean(state_bottle_retail, na.rm = TRUE))
+
+# Create a bar chart of average bottle retail price per year
+year_graph2 <- ggplot(avg_retail_by_year, aes(x = as.factor(Year), y = Avg_Retail_Price)) +
+  geom_bar(stat = "identity", fill = "steelblue", alpha = 0.8) +
+  scale_y_continuous(labels = label_dollar()) +
+  labs(title = "Average State Bottle Retail Price by Year",
+       x = "Year",
+       y = "Average Retail Price ($)") +
+  theme_minimal()
+
+# Save the plot to a PNG file
+ggsave("Graphics/year_graph2.png", plot = year_graph2)
+
+year_graph2
+```
+
+### Seasonal Trend
+
+```{r seasonal-trend}
+
+# Aggregate total sales and volume sold by season
+seasonal_summary <- liquor_data %>%
+  group_by(Season) %>%
+  summarise(
+    Total_Sales = sum(sale_dollars, na.rm = TRUE),
+    Total_Volume = sum(abs(volume_sold_gallons), na.rm = TRUE)
+  )
+
+# Set a specific order for the Season factor to ensure correct chronological display
+seasonal_summary$Season <- factor(seasonal_summary$Season, levels = c("Winter", "Spring", "Summer", "Fall"))
+
+# Create a dual-axis combo chart showing total sales (bar) and volume sold (line) per season
+season_graph <- combo_chart(
+  data = seasonal_summary,
+  xvar = "Season",
+  salesvar = "Total_Sales",
+  volumevar = "Total_Volume",
+  title = "Total Sales and Volume Sold per Season",
+  xlabel = "Season",
+  bar_color = "skyblue",
+  line_color = "darkred",
+  file_name = "Graphics/season_graph.png"
+)
+
+season_graph
+```
+
+### Monthly Trend
+
+```{r monthly-trend}
+
+# Aggregate total sales and volume sold by month
+monthly_summary <- liquor_data %>%
+  group_by(Month) %>%
+  summarise(
+    Total_Sales = sum(sale_dollars, na.rm = TRUE),
+    Total_Volume = sum(abs(volume_sold_gallons), na.rm = TRUE)
+  )
+
+# Convert numeric month values to abbreviated month names (e.g., "Jan", "Feb") and ensure months appear in calendar order on the x-axis
+monthly_summary$Month <- factor(month.abb[monthly_summary$Month],
+                                levels = month.abb)
+# Create a dual-axis chart showing total monthly sales (bar) and volume sold (line)
+month_graph <- combo_chart(
+  data = monthly_summary,
+  xvar = "Month",
+  salesvar = "Total_Sales",
+  volumevar = "Total_Volume",
+  title = "Total Sales and Volume Sold per Month",
+  xlabel = "Month",
+  bar_color = "lightgreen",
+  line_color = "darkblue",
+  file_name = "Graphics/month_graph.png"
+)
+
+month_graph
+```
+
+## Regional Analysis
+
+### County Analysis
+
+```{r county-graph}
+
+# Aggregate the total volume sold (in gallons) by county
+county_volume_raw <- liquor_data %>%
+  group_by(county) %>%
+  summarise(value = sum(volume_sold_gallons, na.rm = TRUE)) %>%
+  ungroup()
+
+# Load the county.regions dataset containing FIPS codes and county names
+data("county.regions")
+
+# Filter the dataset to only include counties in Iowa and convert names to lowercase
+iowa_regions <- county.regions %>%
+  filter(state.name == "iowa") %>%
+  mutate(county_lower = tolower(county.name))
+
+# Join liquor data with FIPS codes using cleaned county names
+county_volume <- county_volume_raw %>%
+  inner_join(iowa_regions, by = c("county" = "county_lower")) %>%
+  select(region, value)
+
+# Create a county-level choropleth map showing total liquor volume sold across Iowa
+choropleth_map <- county_choropleth(county_volume,
+                  state_zoom = "iowa",
+                  title = "Total Liquor Volume Sold by County in Iowa",
+                  legend = "Gallons Sold")
+```
+
+```{r county-graph1}
+
+# Identify the top 5 counties by liquor volume sold
+top5 <- county_volume %>%
+  inner_join(iowa_regions, by = "region") %>%
+  arrange(desc(value)) %>%
+  slice_head(n = 5) %>%
+  mutate(county.name = factor(county.name, levels = rev(county.name)))
+
+# Create a horizontal bar plot for the top 5 counties by volume
+bar_plot <- ggplot(top5, aes(x = value, y = county.name)) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Top 5 Counties by Liquor Volume Sold",
+       x = "Gallons Sold",
+       y = NULL) +
+  scale_x_continuous(labels = scales::comma) +
+  theme_minimal(base_size = 14)
+
+# Combine the choropleth map and bar chart vertically
+combined_plot <- choropleth_map / bar_plot + 
+  plot_layout(heights = c(2, 1))  # 2:1 height ratio (map taller)
+
+# Save the combined graphic to file
+ggsave("Graphics/choropleth_graph1.png", plot = combined_plot)
+
+combined_plot
+```
+
+```{r county-graph2}
+
+# Aggregate total sales dollars by county
+county_volume_raw <- liquor_data %>%
+  group_by(county) %>%
+  summarise(value = sum(sale_dollars, na.rm = TRUE)) %>%
+  ungroup()
+
+# Error handling to warn if matches are missing, since inner_join() silently drops non-matching rows
+if (nrow(county_volume) < nrow(county_volume_raw)) {
+  warning("Some counties did not match during the join. Check county names for inconsistencies.")
+}
+
+# Join using cleaned county names to get FIPS region code
+county_volume <- county_volume_raw %>%
+  inner_join(iowa_regions, by = c("county" = "county_lower")) %>%
+  select(region, value)
+
+# Create a choropleth map showing total sales by county across Iowa
+choropleth_map <- county_choropleth(county_volume,
+                  state_zoom = "iowa",
+                  title = "Total Sales Dollars by County in Iowa",
+                  legend = "Sales Dollars")
+
+# Identify the top 5 counties by sales for bar chart visualization
+top5 <- county_volume %>%
+  inner_join(iowa_regions, by = "region") %>%
+  arrange(desc(value)) %>%
+  slice_head(n = 5) %>%
+  mutate(county.name = factor(county.name, levels = rev(county.name)))
+
+# Create a horizontal bar chart of the top 5 counties by sales dollars
+bar_plot <- ggplot(top5, aes(x = value, y = county.name)) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Top 5 Counties by Sales Dollars",
+       x = "Sales Dollars",
+       y = NULL) +
+  scale_x_continuous(labels = scales::dollar) +
+  theme_minimal(base_size = 14)
+
+# Vertically combine the choropleth and bar chart
+combined_plot2 <- choropleth_map / bar_plot + 
+  plot_layout(heights = c(2, 1))  # 2:1 height ratio (map taller)
+
+# Save the combined figure to a PNG file
+ggsave("Graphics/choropleth_graph2.png", plot = combined_plot2)
+
+combined_plot2
+```
+
+### City Analysis
+
+```{r city-graph}
+
+# Aggregate total sales and volume sold by city
+top10_city <- liquor_data %>%
+  group_by(city) %>%
+  summarise(
+    Total_Sales = sum(sale_dollars, na.rm = TRUE),
+    Total_Volume = sum(volume_sold_gallons, na.rm = TRUE)
+  ) %>%
+  arrange(desc(Total_Sales)) %>%
+  slice_head(n = 10) %>%
+  mutate(city = factor(city, levels = rev(city)))  # preserve order
+
+# Create a combined bar and line chart using the custom combo_chart function
+city_graph <- combo_chart(
+  data = top10_city,
+  xvar = "city",
+  salesvar = "Total_Sales",
+  volumevar = "Total_Volume",
+  title = "Top 10 Cities by Sales with Volume Overlay",
+  xlabel = "City",
+  sales_label = "Total Sales ($)",
+  volume_label = "Total Volume Sold (Gallons)",
+  bar_color = "darkorange",
+  line_color = "steelblue",
+  file_name = "Graphics/city_graph.png",
+  rotate_x_labels = TRUE
+)
+
+city_graph
+```
+
+## Store and Product Analysis
+
+### Vendor Analysis
+
+```{r vendor-analysis}
+
+# Calculate total sales and average bottle price by vendor
+top5_vendors_combo <- liquor_data %>%
+  group_by(vendor_name) %>%
+  summarise(
+    Total_Sales = sum(sale_dollars, na.rm = TRUE),
+    Avg_Price = mean(state_bottle_retail, na.rm = TRUE)
+  ) %>%
+  arrange(desc(Total_Sales)) %>%
+  slice_head(n = 5) %>%
+  mutate(vendor_name = factor(vendor_name, levels = rev(vendor_name)))
+
+# Use combo_chart function to visualize both sales (bar) and average price (line)
+vendor_combo_graph <- combo_chart(
+  data = top5_vendors_combo,
+  xvar = "vendor_name",
+  salesvar = "Total_Sales",
+  volumevar = "Avg_Price",
+  title = "Top 5 Vendors by Sales with Avg Price Overlay",
+  xlabel = "Vendor",
+  sales_label = "Total Sales ($)",
+  volume_label = "Avg Bottle Price ($)",
+  bar_color = "purple",
+  line_color = "orange",
+  file_name = "Graphics/vendor_combo_graph.png",
+  rotate_x_labels = TRUE
+)
+
+vendor_combo_graph
+
+# Make a pie chart showing top categories by vendor for top 5 vendors. 
+
+sales_summary <- liquor_data %>%
+  group_by(vendor_name, category_name) %>%
+  summarize(TotalSales = sum(sale_dollars), .groups = 'drop')
+
+top_vendors <- sales_summary %>%
+  group_by(vendor_name) %>%
+  summarize(TotalVendorSales = sum(TotalSales)) %>%  
+  arrange(desc(TotalVendorSales)) %>%              
+  slice_head(n = 5) %>%                            
+  pull(vendor_name) 
+
+top_n <- 5  
+top_categories <- sales_summary %>%
+  filter(vendor_name %in% top_vendors) %>% 
+  group_by(vendor_name) %>%
+  arrange(desc(TotalSales), .by_group = TRUE) %>%
+  slice_head(n = top_n) %>%
+  ungroup()
+vendors <- unique(top_categories$vendor_name)
+
+for (vendor in vendors) {
+  
+  vendor_data <- top_categories %>%
+    filter(vendor_name == vendor) %>%
+    arrange(desc(TotalSales))  # Ensure descending order
+  
+  # Error handling, issues a warning if vendor data is empty, so fewer unexpected blank plots
+  if (nrow(vendor_data) == 0) {
+  warning(paste("No sales data available for vendor:", vendor))
+  next
+  }
+  
+  vendor_data$category_name <- factor(vendor_data$category_name, levels = vendor_data$category_name)
+  
+  vendor_data <- vendor_data %>%
+    mutate(
+      Percent = TotalSales / sum(TotalSales) * 100,
+      Label = paste0(round(Percent, 1), "%")
+    )
+  
+  pie_chart <- ggplot(vendor_data, aes(x = "", y = TotalSales, fill = category_name)) +
+    geom_bar(stat = "identity", width = 1) +
+    coord_polar(theta = "y", start = 0) +
+    geom_text(
+      aes(label = Label),
+      position = position_stack(vjust = 0.5),
+      color = "white",
+      size = 3
+    ) +
+    labs(
+      title = paste("Top", top_n, "Categories for", vendor),
+      fill = "Category",
+      x = NULL,
+      y = NULL
+    ) +
+    theme_void() +
+    theme(legend.position = "right")
+  
+  print(pie_chart)
+  ggsave(paste0("Graphics/", vendor, "_piechart.png"), plot = pie_chart)
+}
+```
+
+### Product Analysis
+
+```{r product analysis}
+
+# Get the top 5 products by total sales and calculate their average price
+top5_products_combo <- liquor_data %>%
+  group_by(item_description) %>%
+  summarise(
+    Total_Sales = sum(sale_dollars, na.rm = TRUE),
+    Avg_Price = mean(state_bottle_retail, na.rm = TRUE)
+  ) %>%
+  arrange(desc(Total_Sales)) %>%
+  slice_head(n = 5) %>%
+  mutate(item_description = factor(item_description, levels = rev(item_description)))
+
+# Use combo_chart function to visualize total sales (bars) and average price (line)
+product_combo_graph <- combo_chart(
+  data = top5_products_combo,
+  xvar = "item_description",
+  salesvar = "Total_Sales",
+  volumevar = "Avg_Price",
+  title = "Top 5 Products by Sales with Avg Price Overlay",
+  xlabel = "Product",
+  sales_label = "Total Sales ($)",
+  volume_label = "Avg Bottle Price ($)",
+  bar_color = "darkcyan",
+  line_color = "tomato",
+  file_name = "Graphics/product_combo_graph.png",
+  rotate_x_labels = TRUE 
+)
+
+product_combo_graph
+```
+
+```{r bottle-size analysis}
+
+# Summarize total sales and volume by bottle size (in milliliters)
+bottle_size_summary <- liquor_data %>%
+  group_by(bottle_volume_ml) %>%
+  summarise(
+    Total_Sales = sum(sale_dollars, na.rm = TRUE),
+    Total_Volume = sum(volume_sold_gallons, na.rm = TRUE)
+  ) %>%
+  slice_max(order_by = Total_Sales, n = 10) %>%
+  arrange(desc(Total_Sales)) %>%
+  mutate(bottle_volume_ml = as.factor(bottle_volume_ml))
+
+# Create a bar chart to visualize top-selling bottle sizes
+bottle_size_plot <- ggplot(bottle_size_summary, aes(x = bottle_volume_ml, y = Total_Sales)) +
+  geom_col(fill = "dodgerblue") +
+  labs(title = "Top 10 Bottle Sizes by Total Sales", x = "Bottle Volume (mL)", y = "Total Sales ($)") +
+  scale_y_continuous(labels = dollar) +
+  theme_minimal(base_size = 14)
+
+# Save the chart to file
+ggsave("Graphics/bottle_size_plot.png", plot = bottle_size_plot)
+
+bottle_size_plot
+```
+
+### Store Analysis
+
+```{r store-analysis}
+
+# Identify the top 5 stores by total sales and calculate their average bottle price
+top5_stores_combo <- liquor_data %>%
+  group_by(store_name) %>%
+  summarise(
+    Total_Sales = sum(sale_dollars, na.rm = TRUE),
+    Avg_Price = mean(state_bottle_retail, na.rm = TRUE)
+  ) %>%
+  arrange(desc(Total_Sales)) %>%
+  slice_head(n = 5) %>%
+  mutate(store_name = factor(store_name, levels = rev(store_name)))
+
+# Use combo_chart to visualize total sales (bars) and average bottle price (line) by store
+store_combo_graph <- combo_chart(
+  data = top5_stores_combo,
+  xvar = "store_name",
+  salesvar = "Total_Sales",
+  volumevar = "Avg_Price",
+  title = "Top 5 Stores by Sales with Avg Price Overlay",
+  xlabel = "Store",
+  sales_label = "Total Sales ($)",
+  volume_label = "Avg Bottle Price ($)",
+  bar_color = "forestgreen",
+  line_color = "darkred",
+  file_name = "Graphics/store_combo_graph.png",
+  rotate_x_labels = TRUE 
+)
+
+store_combo_graph
+
+# Find the top 5 biggest winners and losers in terms of change in sales from the annual average of the years 2012-2016 to that of the years 2020-2024
+
+
+period_comparison <- liquor_data %>%
+  mutate(year = year(date),
+         period = case_when(
+           year %in% 2012:2016 ~ "2012-2016",
+           year %in% 2020:2024 ~ "2020-2024",
+           TRUE ~ NA_character_
+         )) %>%
+  filter(!is.na(period)) %>%
+  group_by(store_name, period) %>%
+  summarise(avg_sales = mean(sale_dollars, na.rm = TRUE)) %>%
+  pivot_wider(names_from = period, values_from = avg_sales) %>%
+  mutate(
+    pct_change = ((`2020-2024` - `2012-2016`) / `2012-2016`) * 100
+  ) %>%
+  filter(!is.na(pct_change))
+
+top_winners <- period_comparison %>%
+  arrange(desc(pct_change)) %>%
+  head(5)
+
+avg_change <- mean(period_comparison$pct_change, na.rm = TRUE)
+
+# Create bar_data with ordered factor levels
+bar_data <- data.frame(
+  bar_names = c(top_winners$store_name, "Average Change"),
+  bar_values = c(top_winners$pct_change, avg_change)
+) %>%
+  # Reorder bar_names by bar_values (descending)
+  mutate(bar_names = factor(bar_names, levels = bar_names[order(-bar_values)]))
+
+# Create a bar graph
+winners_plot <- ggplot(bar_data, aes(x = bar_names, y = bar_values)) +
+  geom_col(fill = "skyblue") +
+  geom_text(
+    aes(label = paste0(round(bar_values, 1), "%")),  
+    vjust = -0.5,       
+    size = 3.5           
+  ) +  
+  labs(
+    title = "Sales Change from 2012-2016 to 2020-2024",          
+    x = "Store",                        
+    y = "Sales Change (+%x)"                      
+  ) +
+  theme_minimal() + 
+  theme(
+    axis.text.x = element_text(
+      angle = 45,    
+      hjust = 1,     
+      vjust = 1,       
+      size = 6
+    ),
+    plot.margin = margin(t = 10, l = 10, b = 10)
+  ) +
+  coord_cartesian(clip = "off")
+
+ggsave("Graphics/winners_plot.png", plot = winners_plot)
+winners_plot
+
+```
+
+## Insights and Recommendations
+
+-   Sales growth since 2021 is largely driven by rising average bottle prices, especially post-COVID.
+-   Fall and Winter sales peaks align with football season and holiday gatherings --- key times for stocking and promotions.
+-   Consistent volume year-round suggests stable demand, even when sales dollars fluctuate.
+-   Retailers should align inventory and marketing efforts with seasonal spikes, especially in December and summer months.
+-   Vendors employ different pricing strategies --- high sales don't always require high prices, allowing success across pricing tiers.
+-   50 mL and 750 mL bottles are the most in-demand sizes, so retailers should prioritize these formats to maximize turnover.
+-   Fireball dominates top product sales, demonstrating strong brand loyalty across both premium and budget segments.
+-   Top-performing stores show stable sales, but standout locations like I-80 Liquor achieve higher average prices --- offering localized pricing opportunities.
+-   Retailers should diversify inventory by bottle size and price point to serve a range of customer preferences and occasions.
+
+## Limitations and Future Work
+
+-   Further segmentation by store type and event-based analysis could add depth.
+-   Integration of external data (e.g., holidays, weather) could help to identify additional insights from the initial findings
+
+## Conclusion
+
+This project uncovers meaningful trends in Iowa's liquor sales, providing a foundation for smarter inventory decisions and strategic planning among liquor retailers.
+
+## Appendix
+
+```{r data-sample}
+head(liquor_data)
+```
